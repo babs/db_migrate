@@ -45,6 +45,7 @@ import logging
 import os
 import re
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -62,6 +63,9 @@ _VALID_IDENTIFIER = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 # Shared with pre-existing deployments of this tool — keep stable so concurrent
 # runners (e.g. parallel k8s Jobs) always contend on the same lock.
 ADVISORY_LOCK_ID = 8675309
+
+# Gap between connection attempts while waiting for the database (see wait_for_database).
+DB_WAIT_POLL_SECONDS = 2.0
 
 MIGRATIONS_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS {schema}.schema_migrations (
@@ -165,6 +169,39 @@ def create_migration(migrations_dir: Path, description: str) -> Path:
     )
     log.info("migration_created", file=filename)
     return path
+
+
+async def wait_for_database(database_url: str, wait_timeout: float) -> asyncpg.Connection:
+    """Connect, retrying transient failures until ``wait_timeout`` seconds have elapsed.
+
+    A Kubernetes Job or a compose ``depends_on`` often starts the runner before PostgreSQL
+    accepts connections; without a wait the Job crash-loops (and with a low ``backoffLimit``
+    it fails the deploy). ``wait_timeout <= 0`` connects exactly once — the default, so this
+    changes nothing for a CLI run against a down database.
+
+    Only transient conditions are retried: a refused connection / unresolved host (OSError)
+    and PostgreSQL still starting up. A wrong password or a missing database is a permanent
+    misconfiguration and fails immediately rather than after the whole budget.
+    """
+    deadline = time.monotonic() + wait_timeout
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return await asyncpg.connect(database_url, timeout=30)
+        except (OSError, asyncpg.CannotConnectNowError) as e:
+            if time.monotonic() + DB_WAIT_POLL_SECONDS > deadline:
+                raise
+            log.info("database_wait", attempt=attempt, error=str(e))
+            await asyncio.sleep(DB_WAIT_POLL_SECONDS)
+
+
+def parse_wait_timeout(raw: str) -> float:
+    """Parse DB_WAIT_TIMEOUT. Raises MigrationError so a typo fails loudly, not silently at 0."""
+    try:
+        return float(raw)
+    except ValueError as e:
+        raise MigrationError(f"DB_WAIT_TIMEOUT must be a number of seconds, got {raw!r}") from e
 
 
 async def acquire_lock(conn: asyncpg.Connection) -> None:
@@ -340,11 +377,12 @@ async def async_main(args: argparse.Namespace) -> None:
 
     try:
         validate_schema_name(schema)
-    except MigrationError:
-        log.error("invalid_schema_name", schema=schema)
+        wait_timeout = parse_wait_timeout(os.environ.get("DB_WAIT_TIMEOUT", "0"))
+    except MigrationError as e:
+        log.error("invalid_configuration", error=str(e), schema=schema)
         sys.exit(1)
 
-    conn = await asyncpg.connect(database_url, timeout=30)
+    conn = await wait_for_database(database_url, wait_timeout)
     try:
         # Every command touches the tracking table (ensure_schema_and_table), so always
         # serialize on the advisory lock — cheap for read-only commands, and avoids the

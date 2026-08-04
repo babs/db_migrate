@@ -54,6 +54,7 @@ Environment variables (or `.env` file):
 | `DATABASE_URL` | — | Yes | PostgreSQL connection string |
 | `MIGRATIONS_DIR` | `db/migrations` | No | Path to SQL migration files |
 | `SCHEMA_NAME` | `public` | No | PostgreSQL schema for tracking table |
+| `DB_WAIT_TIMEOUT` | `0` | No | Seconds to wait for the database to accept connections (`0` = one attempt) |
 
 SQLAlchemy-style URLs (`postgresql+asyncpg://...`) are automatically normalized to `postgresql://...` for asyncpg compatibility.
 
@@ -69,6 +70,11 @@ CREATE TABLE IF NOT EXISTS {schema}.schema_migrations (
 ```
 
 If `SCHEMA_NAME` is not `public`, the schema is created automatically.
+
+With `DB_WAIT_TIMEOUT` above `0`, the runner retries the initial connection every 2 s until the
+budget is spent — for a Kubernetes Job or a compose `depends_on`, both of which start the runner
+before Postgres accepts connections. Only refused/unresolved connections and PostgreSQL still
+starting up are retried; a wrong password or a missing database fails immediately.
 
 ## Concurrency
 

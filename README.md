@@ -73,6 +73,7 @@ Via environment variables or `.env` file:
 | `DATABASE_URL` | *(required)* | PostgreSQL connection string |
 | `MIGRATIONS_DIR` | `db/migrations` | Migration files directory |
 | `SCHEMA_NAME` | `public` | Schema for tracking table |
+| `DB_WAIT_TIMEOUT` | `0` | Seconds to wait for the database to accept connections (`0` = connect once, fail fast) |
 
 SQLAlchemy-style URLs (`postgresql+asyncpg://`) are automatically normalized.
 
@@ -131,6 +132,12 @@ spec:
                 secretKeyRef:
                   name: db-credentials
                   key: url
+            # The Job is often scheduled before Postgres accepts connections; without a wait
+            # it crash-loops and, past backoffLimit, fails the deploy. Only refused/unresolved
+            # connections and "system is starting up" are retried — a wrong password still
+            # fails immediately.
+            - name: DB_WAIT_TIMEOUT
+              value: "60"
       restartPolicy: OnFailure
   backoffLimit: 3
 ```
@@ -144,6 +151,7 @@ services:
     command: python db_migrate.py
     environment:
       DATABASE_URL: postgresql://user:pass@db:5432/mydb
+      DB_WAIT_TIMEOUT: "30"   # depends_on waits for the container, not for Postgres readiness
     depends_on:
       db:
         condition: service_healthy

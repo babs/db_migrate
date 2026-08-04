@@ -35,6 +35,7 @@ Blocks run in a transaction by default. Disable per block with `-- migrate:up tr
 - `DATABASE_URL` (required) — PostgreSQL connection string
 - `MIGRATIONS_DIR` (default: `db/migrations`) — path to migration files
 - `SCHEMA_NAME` (default: `public`) — schema for tracking table
+- `DB_WAIT_TIMEOUT` (default: `0`) — seconds to wait for the database to accept connections; `0` connects once and fails fast. Set it (e.g. `60`) in a Kubernetes Job, which is usually scheduled before Postgres is ready. Only transient failures are retried (refused/unresolved connection, "system is starting up") — a wrong password fails immediately.
 
 ## Dependencies
 

@@ -2,11 +2,13 @@ import tomllib
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+import asyncpg
 import pytest
 
 import db_migrate
 from db_migrate import (
     ADVISORY_LOCK_ID,
+    DB_WAIT_POLL_SECONDS,
     MigrationError,
     __version__,
     async_main,
@@ -18,11 +20,13 @@ from db_migrate import (
     normalize_database_url,
     parse_migration,
     parse_transaction_option,
+    parse_wait_timeout,
     run_baseline,
     run_migrate,
     run_rollback,
     run_status,
     validate_schema_name,
+    wait_for_database,
 )
 
 # --- Pure function tests ---
@@ -483,6 +487,94 @@ class TestParserExclusivity:
         args = build_parser().parse_args(["--dry-run", "--verbose"])
         assert args.dry_run is True
         assert args.verbose is True
+
+
+class TestParseWaitTimeout:
+    def test_reads_seconds(self) -> None:
+        assert parse_wait_timeout("60") == 60.0
+        assert parse_wait_timeout("0") == 0.0
+
+    def test_rejects_garbage(self) -> None:
+        """A typo must fail loudly: silently falling back to 0 would drop the wait a Job needs."""
+        with pytest.raises(MigrationError, match="DB_WAIT_TIMEOUT"):
+            parse_wait_timeout("30s")
+
+
+class TestWaitForDatabase:
+    @pytest.mark.asyncio
+    async def test_connects_once_when_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Default (0) must preserve the previous behaviour: one attempt, error surfaced."""
+        calls = []
+
+        async def connect(*a: object, **kw: object) -> object:
+            calls.append(1)
+            raise OSError("refused")
+
+        monkeypatch.setattr(db_migrate.asyncpg, "connect", connect)
+        with pytest.raises(OSError, match="refused"):
+            await wait_for_database("postgresql://u:p@localhost/db", 0)
+        assert len(calls) == 1
+
+    @staticmethod
+    def _fake_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+        """Stub sleep AND monotonic together: the budget is spent by sleeping, so freezing only
+        one of the two would leave the wait loop spinning forever."""
+        now = [1000.0]
+        slept: list[float] = []
+
+        async def sleep(seconds: float) -> None:
+            slept.append(seconds)
+            now[0] += seconds
+
+        monkeypatch.setattr(db_migrate.asyncio, "sleep", sleep)
+        monkeypatch.setattr(db_migrate.time, "monotonic", lambda: now[0])
+        return slept
+
+    @pytest.mark.asyncio
+    async def test_retries_until_the_database_accepts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        conn = _mock_conn()
+        calls = []
+
+        async def connect(*a: object, **kw: object) -> object:
+            calls.append(1)
+            if len(calls) < 3:
+                raise OSError("connection refused")
+            return conn
+
+        slept = self._fake_clock(monkeypatch)
+        monkeypatch.setattr(db_migrate.asyncpg, "connect", connect)
+        assert await wait_for_database("postgresql://u:p@localhost/db", 60) is conn
+        assert len(calls) == 3
+        assert slept == [DB_WAIT_POLL_SECONDS, DB_WAIT_POLL_SECONDS]
+
+    @pytest.mark.asyncio
+    async def test_does_not_retry_a_permanent_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A wrong password is a misconfiguration: fail now, not after the whole budget."""
+        calls = []
+
+        async def connect(*a: object, **kw: object) -> object:
+            calls.append(1)
+            raise asyncpg.InvalidPasswordError("nope")
+
+        monkeypatch.setattr(db_migrate.asyncpg, "connect", connect)
+        with pytest.raises(asyncpg.InvalidPasswordError):
+            await wait_for_database("postgresql://u:p@localhost/db", 60)
+        assert len(calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_gives_up_at_the_deadline(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = []
+
+        async def connect(*a: object, **kw: object) -> object:
+            calls.append(1)
+            raise OSError("refused")
+
+        self._fake_clock(monkeypatch)
+        monkeypatch.setattr(db_migrate.asyncpg, "connect", connect)
+        # A budget of one poll interval buys exactly one retry, then the error surfaces.
+        with pytest.raises(OSError, match="refused"):
+            await wait_for_database("postgresql://u:p@localhost/db", DB_WAIT_POLL_SECONDS * 1.5)
+        assert len(calls) == 2
 
 
 class TestAsyncMainDispatch:
